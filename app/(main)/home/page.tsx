@@ -6,7 +6,8 @@ import { useRouter } from 'next/navigation'
 import { WORD_LIBRARIES } from '@/lib/words'
 import type { LibraryData } from '@/lib/words'
 import type { Profile, UserAchievements } from '@/types'
-import { getStorageJSON, setStorageJSON, todayStr, getGreeting, getMotivationalQuote, getHeartsWithRegen } from '@/lib/utils'
+import { getLevel } from '@/types'
+import { getStorageJSON, setStorageJSON, todayStr, getGreeting, getMotivationalQuote, getMaxHearts, getHeartRegenMinutes } from '@/lib/utils'
 
 interface UnitProgressMap { [key: string]: string }
 
@@ -20,14 +21,34 @@ export default function HomePage() {
   const [mounted, setMounted] = useState(false)
   const [quote] = useState(getMotivationalQuote)
   const [hearts, setHearts] = useState(5)
+  const [nextRegenMin, setNextRegenMin] = useState<number | null>(null)
+
+  // Real-time heart regen timer
+  useEffect(() => {
+    if (!profile) return
+    const compute = () => {
+      const maxH = getMaxHearts()
+      if (profile.hearts >= maxH) { setHearts(maxH); setNextRegenMin(null); return }
+      if (!profile.hearts_updated_at) { setHearts(profile.hearts); setNextRegenMin(null); return }
+      const elapsed = Date.now() - new Date(profile.hearts_updated_at).getTime()
+      const regenMs = getHeartRegenMinutes() * 60 * 1000
+      const regened = Math.floor(elapsed / regenMs)
+      const newH = Math.min(maxH, profile.hearts + regened)
+      setHearts(newH)
+      if (newH < maxH) {
+        setNextRegenMin(Math.ceil((regenMs - (elapsed % regenMs)) / 60000))
+      } else {
+        setNextRegenMin(null)
+      }
+    }
+    compute()
+    const interval = setInterval(compute, 15000)
+    return () => clearInterval(interval)
+  }, [profile])
 
   useEffect(() => {
     const p = getStorageJSON<Profile | null>('current_user', null)
     setProfile(p)
-    if (p) {
-      const h = getHeartsWithRegen(p)
-      setHearts(h)
-    }
     let lib = localStorage.getItem('selected_library')
     if (lib && ['cet4', 'cet6', 'ielts'].includes(lib)) {
       lib = 'chuzhong'
@@ -60,9 +81,10 @@ export default function HomePage() {
   }, [])
 
   const handleStartUnit = useCallback((unitIndex: number) => {
+    if (hearts <= 0) return // Can't start with no hearts
     if (unitProgress[`unit_${unitIndex}`] === 'locked') return
     router.push(`/learn/${unitIndex}`)
-  }, [unitProgress, router])
+  }, [unitProgress, router, hearts])
 
   const handleSetGoal = (goal: number) => {
     if (!profile) return
@@ -87,27 +109,13 @@ export default function HomePage() {
     return (
       <div className="min-h-screen bg-white flex flex-col items-center justify-center px-8">
         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="w-full max-w-sm text-center">
-          <motion.div
-            animate={{ rotate: [0, -10, 10, -5, 5, 0] }}
-            transition={{ delay: 0.3, duration: 0.6 }}
-            className="text-6xl mb-6"
-          >
-            🎉
-          </motion.div>
+          <motion.div animate={{ rotate: [0, -10, 10, -5, 5, 0] }} transition={{ delay: 0.3, duration: 0.6 }} className="text-6xl mb-6">🎉</motion.div>
           <h2 className="text-[24px] font-extrabold text-[#1A1A1A] mb-2">欢迎加入 LingoLeap!</h2>
           <p className="text-sm text-[#999] mb-10">设置每日目标，开始你的词汇冒险</p>
           <div className="grid grid-cols-2 gap-3 mb-8">
             {[10, 15, 20, 30].map(n => (
-              <motion.button
-                key={n}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => handleSetGoal(n)}
-                className={`py-4 rounded-2xl font-bold text-[15px] transition-all ${
-                  profile?.daily_goal === n
-                    ? 'bg-[#FF6B00] text-white shadow-glow'
-                    : 'bg-[#F5F5F0] text-[#666] hover:bg-[#EEEEEE]'
-                }`}
-              >
+              <motion.button key={n} whileTap={{ scale: 0.95 }} onClick={() => handleSetGoal(n)}
+                className={`py-4 rounded-2xl font-bold text-[15px] transition-all ${profile?.daily_goal === n ? 'bg-[#FF6B00] text-white shadow-glow' : 'bg-[#F5F5F0] text-[#666] hover:bg-[#EEEEEE]'}`}>
                 {n} 个/天
               </motion.button>
             ))}
@@ -135,15 +143,9 @@ export default function HomePage() {
           {WORD_LIBRARIES.map((lib, i) => {
             const totalWords = lib.units.reduce((s, u) => s + u.words.length, 0)
             return (
-              <motion.button
-                key={lib.id}
-                initial={{ y: 20, opacity: 0 }}
-                animate={{ y: 0, opacity: 1 }}
-                transition={{ delay: i * 0.08 }}
-                whileTap={{ scale: 0.98 }}
+              <motion.button key={lib.id} initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ delay: i * 0.08 }} whileTap={{ scale: 0.98 }}
                 onClick={() => handleSelectLibrary(lib)}
-                className="w-full flex items-center gap-4 bg-white rounded-2xl p-4 text-left shadow-card active:shadow-sm transition-all"
-              >
+                className="w-full flex items-center gap-4 bg-white rounded-2xl p-4 text-left shadow-card active:shadow-sm transition-all">
                 <div className="w-16 h-16 bg-gradient-to-br from-[#FF6B00] to-[#FF9248] rounded-2xl flex items-center justify-center text-3xl shrink-0 shadow-md">
                   {lib.icon}
                 </div>
@@ -166,15 +168,12 @@ export default function HomePage() {
   // ====== Main Home ======
   const completedCount = Object.values(unitProgress).filter(v => v === 'completed').length
   const totalWords = currentLib.units.reduce((s, u) => s + u.words.length, 0)
-  const learnedWords = currentLib.units
-    .filter((_, i) => unitProgress[`unit_${i}`] === 'completed')
-    .reduce((s, u) => s + u.words.length, 0)
+  const learnedWords = currentLib.units.filter((_, i) => unitProgress[`unit_${i}`] === 'completed').reduce((s, u) => s + u.words.length, 0)
 
   return (
     <div className="min-h-screen bg-[#F5F5F0] pb-4">
       {/* Header card */}
       <div className="bg-gradient-to-br from-[#FF6B00] via-[#FF8534] to-[#FF9248] px-5 pt-safe pb-8 rounded-b-[28px] shadow-glow">
-        {/* Top bar */}
         <div className="flex items-center justify-between h-12 mb-4">
           <div className="flex items-center gap-2">
             <div className="w-9 h-9 bg-white/20 rounded-xl flex items-center justify-center">
@@ -186,10 +185,13 @@ export default function HomePage() {
             </div>
           </div>
           <div className="flex items-center gap-3">
-            {/* Hearts */}
+            {/* Hearts with regen timer */}
             <div className="flex items-center gap-1 bg-white/15 rounded-full px-2.5 py-1">
-              <span className="text-sm animate-heart-beat">❤️</span>
+              <span className={`text-sm ${hearts <= 2 ? 'animate-heart-beat' : ''}`}>❤️</span>
               <span className="text-white font-bold text-xs">{hearts}</span>
+              {nextRegenMin && hearts < getMaxHearts() && (
+                <span className="text-white/50 text-[9px] ml-0.5">⏱{nextRegenMin}m</span>
+              )}
             </div>
             {/* Streak */}
             {profile && profile.streak_days > 0 && (
@@ -206,12 +208,7 @@ export default function HomePage() {
           <div className="relative w-20 h-20 shrink-0">
             <svg className="w-20 h-20 -rotate-90" viewBox="0 0 80 80">
               <circle cx="40" cy="40" r="34" stroke="rgba(255,255,255,0.2)" strokeWidth="6" fill="none" />
-              <motion.circle
-                cx="40" cy="40" r="34"
-                stroke="white"
-                strokeWidth="6"
-                fill="none"
-                strokeLinecap="round"
+              <motion.circle cx="40" cy="40" r="34" stroke="white" strokeWidth="6" fill="none" strokeLinecap="round"
                 strokeDasharray={2 * Math.PI * 34}
                 initial={{ strokeDashoffset: 2 * Math.PI * 34 }}
                 animate={{ strokeDashoffset: 2 * Math.PI * 34 * (1 - dailyProgress) }}
@@ -241,38 +238,40 @@ export default function HomePage() {
       <div className="px-4 -mt-4 space-y-3">
         {/* Quick actions */}
         <div className="grid grid-cols-3 gap-2.5">
-          <motion.button
-            whileTap={{ scale: 0.95 }}
-            onClick={() => router.push('/practice')}
-            className="bg-white rounded-2xl p-3.5 text-center shadow-card"
-          >
+          <motion.button whileTap={{ scale: 0.95 }} onClick={() => router.push('/practice')}
+            className="bg-white rounded-2xl p-3.5 text-center shadow-card">
             <div className="text-2xl mb-1">🎯</div>
             <p className="text-xs font-bold text-[#1A1A1A]">随机练习</p>
           </motion.button>
-          <motion.button
-            whileTap={{ scale: 0.95 }}
-            onClick={() => router.push('/review')}
-            className="bg-white rounded-2xl p-3.5 text-center shadow-card"
-          >
+          <motion.button whileTap={{ scale: 0.95 }} onClick={() => router.push('/review')}
+            className="bg-white rounded-2xl p-3.5 text-center shadow-card">
             <div className="text-2xl mb-1">🔄</div>
             <p className="text-xs font-bold text-[#1A1A1A]">智能复习</p>
           </motion.button>
-          <motion.button
-            whileTap={{ scale: 0.95 }}
-            onClick={() => router.push('/stats')}
-            className="bg-white rounded-2xl p-3.5 text-center shadow-card"
-          >
+          <motion.button whileTap={{ scale: 0.95 }} onClick={() => router.push('/stats')}
+            className="bg-white rounded-2xl p-3.5 text-center shadow-card">
             <div className="text-2xl mb-1">📊</div>
             <p className="text-xs font-bold text-[#1A1A1A]">学习统计</p>
           </motion.button>
         </div>
 
+        {/* Hearts depleted warning */}
+        {hearts <= 0 && (
+          <motion.div initial={{ y: 10, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+            className="bg-[#FFF0F0] border border-[#FF4B4B]/20 rounded-2xl p-4 flex items-center gap-3">
+            <span className="text-2xl">💔</span>
+            <div className="flex-1">
+              <p className="font-bold text-[13px] text-[#FF4B4B]">心用完了</p>
+              <p className="text-[11px] text-[#999]">
+                {nextRegenMin ? `${nextRegenMin}分钟后恢复1颗心` : '每30分钟恢复1颗心'}
+              </p>
+            </div>
+          </motion.div>
+        )}
+
         {/* Current book card */}
-        <motion.button
-          whileTap={{ scale: 0.98 }}
-          onClick={() => setShowLibPicker(true)}
-          className="w-full flex items-center gap-4 bg-white rounded-2xl p-4 shadow-card text-left"
-        >
+        <motion.button whileTap={{ scale: 0.98 }} onClick={() => setShowLibPicker(true)}
+          className="w-full flex items-center gap-4 bg-white rounded-2xl p-4 shadow-card text-left">
           <div className="w-14 h-14 bg-gradient-to-br from-[#FF6B00] to-[#FF9248] rounded-2xl flex items-center justify-center text-2xl shrink-0 shadow-sm">
             {currentLib.icon}
           </div>
@@ -283,8 +282,7 @@ export default function HomePage() {
               <span className="text-xs text-[#58CC02] font-semibold">已学 {learnedWords}</span>
             </div>
             <div className="h-1.5 bg-[#F0F0E8] rounded-full overflow-hidden mt-2">
-              <motion.div
-                className="h-full bg-[#58CC02] rounded-full progress-striped"
+              <motion.div className="h-full bg-[#58CC02] rounded-full progress-striped"
                 initial={{ width: 0 }}
                 animate={{ width: `${totalWords > 0 ? (learnedWords / totalWords * 100) : 0}%` }}
                 transition={{ duration: 0.8, ease: 'easeOut' }}
@@ -324,20 +322,12 @@ export default function HomePage() {
               const isCompleted = status === 'completed'
 
               return (
-                <motion.button
-                  key={i}
-                  initial={{ x: i % 2 === 0 ? -12 : 12, opacity: 0 }}
-                  animate={{ x: 0, opacity: 1 }}
-                  transition={{ delay: i * 0.04 }}
+                <motion.button key={i} initial={{ x: i % 2 === 0 ? -12 : 12, opacity: 0 }} animate={{ x: 0, opacity: 1 }} transition={{ delay: i * 0.04 }}
                   whileTap={!isLocked ? { scale: 0.98 } : undefined}
                   onClick={() => handleStartUnit(i)}
-                  disabled={isLocked}
+                  disabled={isLocked || hearts <= 0}
                   className={`w-full flex items-center gap-3.5 rounded-2xl p-3.5 text-left transition-all ${
-                    isLocked
-                      ? 'bg-[#F5F5F0] opacity-50'
-                      : isCompleted
-                        ? 'bg-[#F0FFF4] border border-[#58CC02]/20'
-                        : 'bg-[#FFF3E8] border border-[#FF6B00]/20'
+                    isLocked ? 'bg-[#F5F5F0] opacity-50' : isCompleted ? 'bg-[#F0FFF4] border border-[#58CC02]/20' : 'bg-[#FFF3E8] border border-[#FF6B00]/20'
                   }`}
                 >
                   <div className={`w-11 h-11 rounded-xl flex items-center justify-center text-white font-bold text-base shrink-0 ${

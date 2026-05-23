@@ -7,6 +7,8 @@ import { WORD_LIBRARIES, getLibraryById } from '@/lib/words'
 import type { Word } from '@/types'
 import { sm2, qualityFromCorrect } from '@/lib/srs'
 import { getStorageJSON, setStorageJSON, todayStr, shuffle } from '@/lib/utils'
+import { getWordEmoji } from '@/lib/word-visuals'
+import { playCorrect, playWrong, playComplete } from '@/lib/sounds'
 
 interface SRSItem {
   word: Word
@@ -106,7 +108,8 @@ export default function ReviewPage() {
     }
 
     const isCorrect = quality >= 3
-    if (isCorrect) setXpEarned(x => x + 8)
+    if (isCorrect) { setXpEarned(x => x + 8); playCorrect() }
+    else { playWrong() }
     setSelfAssessment(quality)
     setReviewed(r => r + 1)
 
@@ -134,7 +137,8 @@ export default function ReviewPage() {
       data[current.word.english] = { easeFactor: result.easeFactor, interval: result.interval, repetitions: result.repetitions, nextReview: result.nextReview.toISOString() }
       setStorageJSON(key, data)
     }
-    if (correct) setXpEarned(x => x + 10)
+    if (correct) { setXpEarned(x => x + 10); playCorrect() }
+    else { playWrong() }
     setReviewed(r => r + 1)
   }, [current, correctOptionIdx, showFeedback])
 
@@ -169,6 +173,8 @@ export default function ReviewPage() {
 
   // Done
   if (isDone) {
+    // Play completion sound
+    playComplete()
     return (
       <div className="min-h-screen bg-white flex items-center justify-center px-8">
         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="text-center">
@@ -241,6 +247,7 @@ export default function ReviewPage() {
                   >
                     {/* Front */}
                     <div className="absolute inset-0 bg-white rounded-3xl p-8 flex flex-col items-center justify-center shadow-elevated" style={{ backfaceVisibility: 'hidden' }}>
+                      {(() => { const emoji = getWordEmoji(current?.word.english || ''); return emoji ? <span className="text-5xl mb-3">{emoji}</span> : null })()}
                       <p className="text-[36px] font-extrabold text-[#1A1A1A] mb-2">{current?.word.english}</p>
                       <p className="text-sm text-[#999] mb-4">{current?.word.phonetic}</p>
                       <button onClick={(e) => { e.stopPropagation(); speak(current?.word.english || '') }} className="w-12 h-12 bg-[#FF6B00]/10 rounded-xl flex items-center justify-center">

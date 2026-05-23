@@ -6,8 +6,11 @@ import { useRouter } from 'next/navigation'
 import { WORD_LIBRARIES, getLibraryById } from '@/lib/words'
 import type { LibraryData } from '@/lib/words'
 import { generatePracticeQuestions } from '@/lib/questions'
+import { getWordEmoji } from '@/lib/word-visuals'
 import type { Word, Question, Profile } from '@/types'
+import { getLevel } from '@/types'
 import { getStorageJSON, setStorageJSON, todayStr, shuffle } from '@/lib/utils'
+import { playCorrect, playWrong, playComplete, playHeartBreak } from '@/lib/sounds'
 
 function toWord(wd: { english: string; chinese: string; phonetic: string; part_of_speech: string; example_en: string; example_cn: string }, index: number, unitId: string): Word {
   return {
@@ -73,21 +76,36 @@ export default function PracticePage() {
     }
     setSelected(answer); setIsCorrect(correct); setShowFeedback(true)
     if (correct) {
-      setCombo(c => c + 1)
-      setXpEarned(x => x + 10 + Math.min(combo, 5) * 2) // combo bonus
+      const newCombo = combo + 1
+      setCombo(newCombo)
+      setXpEarned(x => x + 10 + Math.min(newCombo - 1, 5) * 2)
       setCorrectCount(c => c + 1)
+      playCorrect()
     } else {
       setCombo(0)
       setHearts(h => Math.max(0, h - 1))
+      playWrong()
+      playHeartBreak()
     }
   }, [q, showFeedback, combo])
 
   const handleNext = useCallback(() => {
     if (currentIdx >= questions.length - 1) {
       setStep('done')
+      playComplete()
       const p = getStorageJSON<Profile | null>('current_user', null)
       if (p) {
-        p.total_xp += xpEarned; p.hearts = hearts; p.last_study_date = todayStr()
+        p.total_xp += xpEarned; p.hearts = hearts
+        const today = todayStr()
+        const lastDate = p.last_study_date
+        if (lastDate !== today) {
+          const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1)
+          if (lastDate === yesterday.toISOString().split('T')[0]) { p.streak_days += 1 }
+          else { p.streak_days = 1 }
+        }
+        p.last_study_date = today
+        p.level = getLevel(p.total_xp)
+        p.updated_at = new Date().toISOString()
         setStorageJSON('current_user', p); setStorageJSON(`user_${p.email}`, p)
       }
       const learnedKey = `learned_${todayStr()}`
@@ -277,7 +295,8 @@ export default function PracticePage() {
             </p>
 
             <div className="mb-8">
-              {q.type === 'listen_choose' ? (
+              {(() => { const wordEmoji = getWordEmoji(q.word.english); return (
+              q.type === 'listen_choose' ? (
                 <button onClick={() => speak(q.word.english)} className="flex items-center gap-3">
                   <div className="w-16 h-16 bg-[#1CB0F6] rounded-2xl flex items-center justify-center shadow-md shadow-blue-200">
                     <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
@@ -285,31 +304,44 @@ export default function PracticePage() {
                   <span className="text-sm text-[#999]">点击播放发音</span>
                 </button>
               ) : q.type === 'spell' ? (
-                <div>
-                  <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
-                  <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                <div className="flex items-center gap-3">
+                  {wordEmoji && <span className="text-4xl">{wordEmoji}</span>}
+                  <div>
+                    <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
+                    <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                  </div>
                 </div>
               ) : q.type === 'fill_blank' ? (
                 <div>
-                  <p className="text-[17px] font-semibold text-[#1A1A1A] leading-relaxed">{q.word.example_en?.replace(new RegExp(q.word.english, 'gi'), '______')}</p>
+                  <div className="flex items-center gap-2 mb-2">
+                    {wordEmoji && <span className="text-2xl">{wordEmoji}</span>}
+                    <p className="text-[17px] font-semibold text-[#1A1A1A] leading-relaxed">{q.word.example_en?.replace(new RegExp(q.word.english, 'gi'), '______')}</p>
+                  </div>
                   <p className="text-sm text-[#999] mt-2">{q.word.example_cn}</p>
                 </div>
               ) : q.type === 'en_to_cn' ? (
-                <div>
-                  <p className="text-[32px] font-bold text-[#1A1A1A] mb-1">{q.word.english}</p>
-                  <div className="flex items-center gap-2">
-                    <p className="text-sm text-[#999]">{q.word.phonetic}</p>
-                    <button onClick={() => speak(q.word.english)} className="text-[#1CB0F6]">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
-                    </button>
+                <div className="flex items-center gap-3">
+                  {wordEmoji && <span className="text-4xl">{wordEmoji}</span>}
+                  <div>
+                    <p className="text-[32px] font-bold text-[#1A1A1A] mb-1">{q.word.english}</p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                      <button onClick={() => speak(q.word.english)} className="text-[#1CB0F6]">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (
-                <div>
-                  <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
-                  <p className="text-sm text-[#999]">{q.word.part_of_speech}</p>
+                <div className="flex items-center gap-3">
+                  {wordEmoji && <span className="text-3xl">{wordEmoji}</span>}
+                  <div>
+                    <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
+                    <p className="text-sm text-[#999]">{q.word.part_of_speech}</p>
+                  </div>
                 </div>
-              )}
+              )
+              ) })() }
             </div>
 
             {q.type === 'spell' ? (

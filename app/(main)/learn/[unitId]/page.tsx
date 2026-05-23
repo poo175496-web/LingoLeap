@@ -5,8 +5,11 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { useRouter, useParams } from 'next/navigation'
 import { WORD_LIBRARIES } from '@/lib/words'
 import { buildQuestion } from '@/lib/questions'
+import { getWordEmoji } from '@/lib/word-visuals'
 import type { Word, Question, Profile } from '@/types'
-import { shuffle, getStorageJSON, setStorageJSON, todayStr } from '@/lib/utils'
+import { getLevel } from '@/types'
+import { shuffle, getStorageJSON, setStorageJSON, todayStr, getMaxHearts } from '@/lib/utils'
+import { playCorrect, playWrong, playComplete, playCombo, playHeartBreak } from '@/lib/sounds'
 
 function toWord(wd: { english: string; chinese: string; phonetic: string; part_of_speech: string; example_en: string; example_cn: string }, index: number, unitId: string): Word {
   return {
@@ -43,10 +46,13 @@ export default function LearnPage() {
   const [showFeedback, setShowFeedback] = useState(false)
   const [isCorrect, setIsCorrect] = useState(false)
   const [hearts, setHearts] = useState(5)
-  const [streak, setStreak] = useState(0)
+  const [combo, setCombo] = useState(0)
   const [xpEarned, setXpEarned] = useState(0)
   const [correctCount, setCorrectCount] = useState(0)
   const [isComplete, setIsComplete] = useState(false)
+  const [showComboAnim, setShowComboAnim] = useState(false)
+  const [showXpFloat, setShowXpFloat] = useState(false)
+  const [xpFloatVal, setXpFloatVal] = useState(0)
   const [mounted, setMounted] = useState(false)
   const spellRef = useRef<HTMLInputElement>(null)
   const startTime = useRef(Date.now())
@@ -63,7 +69,7 @@ export default function LearnPage() {
   // Load profile hearts
   useEffect(() => {
     const p = getStorageJSON<Profile | null>('current_user', null)
-    if (p) setHearts(p.hearts)
+    if (p) setHearts(Math.min(p.hearts, getMaxHearts()))
     setMounted(true)
   }, [])
 
@@ -75,7 +81,7 @@ export default function LearnPage() {
     }
   }, [words])
 
-  // Focus spell input when new spell question appears
+  // Focus spell input
   useEffect(() => {
     if (!showFeedback && questions[currentIdx]?.type === 'spell') {
       setTimeout(() => spellRef.current?.focus(), 150)
@@ -100,62 +106,92 @@ export default function LearnPage() {
     setShowFeedback(true)
 
     if (correct) {
-      setStreak(s => s + 1)
-      // Use functional update to read current streak
-      setXpEarned(x => {
-        // streak hasn't updated yet in closure, use the new value via callback
-        return x + 10
-      })
+      const newCombo = combo + 1
+      setCombo(newCombo)
+      const bonus = Math.min(newCombo - 1, 5) * 2 // 0, 2, 4, 6, 8, 10 bonus
+      const xpGain = 10 + bonus
+      setXpEarned(x => x + xpGain)
+      setXpFloatVal(xpGain)
+      setShowXpFloat(true)
+      setTimeout(() => setShowXpFloat(false), 800)
       setCorrectCount(c => c + 1)
+
+      playCorrect()
+      if (newCombo >= 3 && newCombo % 3 === 0) {
+        playCombo()
+        setShowComboAnim(true)
+        setTimeout(() => setShowComboAnim(false), 600)
+      }
     } else {
-      setStreak(0)
-      setHearts(h => Math.max(0, h - 1))
+      setCombo(0)
+      const newHearts = Math.max(0, hearts - 1)
+      setHearts(newHearts)
+      playWrong()
+      playHeartBreak()
     }
 
     startTime.current = Date.now()
-  }, [q, showFeedback])
+  }, [q, showFeedback, combo, hearts])
 
   const handleNext = useCallback(() => {
     if (currentIdx >= questions.length - 1) {
       setIsComplete(true)
+      playComplete()
+
       // Save completion
       const libId = localStorage.getItem('selected_library')
       if (libId) {
         const key = `progress_${libId}`
         const prog = getStorageJSON<Record<string, string>>(key, {})
         prog[`unit_${unitId}`] = 'completed'
-        // Unlock next unit
         if (currentLib && unitId + 1 < currentLib.units.length) {
           prog[`unit_${unitId + 1}`] = 'unlocked'
         }
         setStorageJSON(key, prog)
       }
-      // Update XP
+
+      // Update profile with XP, hearts, streak
       const p = getStorageJSON<Profile | null>('current_user', null)
       if (p) {
         p.total_xp += xpEarned
         p.hearts = hearts
-        p.last_study_date = todayStr()
-        // Update streak
-        const lastDate = p.last_study_date
         const today = todayStr()
+        const lastDate = p.last_study_date
         if (lastDate !== today) {
           const yesterday = new Date()
           yesterday.setDate(yesterday.getDate() - 1)
-          if (lastDate === yesterday.toISOString().split('T')[0]) {
+          const yStr = yesterday.toISOString().split('T')[0]
+          if (lastDate === yStr) {
             p.streak_days += 1
-          } else if (lastDate !== today) {
+          } else {
             p.streak_days = 1
           }
         }
+        p.last_study_date = today
+        p.level = getLevel(p.total_xp)
         p.updated_at = new Date().toISOString()
         setStorageJSON('current_user', p)
         setStorageJSON(`user_${p.email}`, p)
       }
-      // Update daily learned count
+
+      // Daily learned count
       const learnedKey = `learned_${todayStr()}`
       const prevLearned = getStorageJSON<number>(learnedKey, 0)
       setStorageJSON(learnedKey, prevLearned + correctCount)
+
+      // Check achievements
+      const ach = getStorageJSON<{ unlocked: string[]; perfectStreak: number; totalWordsMastered: number }>('user_achievements', { unlocked: [], perfectStreak: 0, totalWordsMastered: 0 })
+      if (!ach.unlocked.includes('first_learn')) ach.unlocked.push('first_learn')
+      const hour = new Date().getHours()
+      if (hour >= 23 && !ach.unlocked.includes('night_owl')) ach.unlocked.push('night_owl')
+      if (hour < 6 && !ach.unlocked.includes('early_bird')) ach.unlocked.push('early_bird')
+      if (correctCount === questions.length && !ach.unlocked.includes('speed_perfect')) {
+        ach.unlocked.push('speed_perfect')
+        ach.perfectStreak += 1
+      }
+      if (ach.perfectStreak >= 3 && !ach.unlocked.includes('speed_3perfect')) ach.unlocked.push('speed_3perfect')
+      setStorageJSON('user_achievements', ach)
+
       return
     }
 
@@ -171,15 +207,14 @@ export default function LearnPage() {
   if (hearts <= 0 && !isComplete && mounted) {
     return (
       <div className="min-h-screen bg-white flex items-center justify-center px-8">
-        <motion.div initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="text-center">
-          <div className="w-20 h-20 bg-[#FFF0F0] rounded-full flex items-center justify-center mx-auto mb-6">
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="#F44336" stroke="none"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" /></svg>
-          </div>
+        <motion.div initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="text-center w-full max-w-sm">
+          <motion.div animate={{ scale: [1, 1.2, 1] }} transition={{ repeat: 2, duration: 0.5 }} className="text-6xl mb-6">💔</motion.div>
           <h2 className="text-xl font-bold text-[#1A1A1A] mb-2">心用完了</h2>
-          <p className="text-sm text-[#999] mb-8">休息一下，稍后再来吧</p>
+          <p className="text-sm text-[#999] mb-2">每 30 分钟恢复 1 颗心</p>
+          <p className="text-xs text-[#CCC] mb-8">休息一下，稍后再来吧 💪</p>
           <button
             onClick={() => router.push('/home')}
-            className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] active:scale-[0.98] transition-transform"
+            className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] active:scale-[0.98] transition-transform shadow-md"
           >
             返回首页
           </button>
@@ -191,6 +226,7 @@ export default function LearnPage() {
   // Lesson complete
   if (isComplete) {
     const accuracy = questions.length > 0 ? Math.round((correctCount / questions.length) * 100) : 0
+    const p = getStorageJSON<Profile | null>('current_user', null)
     return (
       <div className="min-h-screen bg-white flex items-center justify-center px-8">
         <motion.div
@@ -199,13 +235,13 @@ export default function LearnPage() {
           transition={{ type: 'spring', bounce: 0.3 }}
           className="w-full max-w-sm text-center"
         >
-          <div className="w-24 h-24 bg-gradient-to-br from-[#FF6B00] to-[#FF9248] rounded-full flex items-center justify-center mx-auto mb-6 shadow-lg shadow-orange-200">
-            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2"><path d="M12 15l-2 5l9-9l-5-2z" /><circle cx="12" cy="12" r="10" /></svg>
-          </div>
+          <motion.div animate={{ rotate: [0, -5, 5, 0] }} transition={{ delay: 0.3, duration: 0.5 }} className="text-6xl mb-4">
+            {accuracy >= 90 ? '🏆' : accuracy >= 70 ? '🎉' : '💪'}
+          </motion.div>
           <h2 className="text-2xl font-bold text-[#1A1A1A] mb-1">单元完成!</h2>
-          <p className="text-sm text-[#999] mb-8">{currentUnit?.name}</p>
+          <p className="text-sm text-[#999] mb-6">{currentUnit?.name}</p>
 
-          <div className="flex gap-4 mb-8">
+          <div className="flex gap-3 mb-6">
             <div className="flex-1 bg-[#FFF8F0] rounded-2xl p-4">
               <p className="text-2xl font-bold text-[#FF6B00]">+{xpEarned}</p>
               <p className="text-xs text-[#999] mt-1">经验值</p>
@@ -220,18 +256,46 @@ export default function LearnPage() {
             </div>
           </div>
 
-          <button
-            onClick={() => router.push('/home')}
-            className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] active:scale-[0.98] transition-transform shadow-md shadow-orange-200"
-          >
-            继续学习
-          </button>
+          {/* Level up indicator */}
+          {p && (
+            <div className="bg-[#F5F5F0] rounded-2xl p-3 mb-6 flex items-center justify-center gap-2">
+              <span className="text-sm">🏅</span>
+              <span className="text-sm font-semibold text-[#1A1A1A]">等级 {p.level}</span>
+              <span className="text-xs text-[#999]">· {p.total_xp} XP</span>
+            </div>
+          )}
+
+          {accuracy === 100 && (
+            <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} className="bg-[#FFD700]/10 rounded-2xl p-3 mb-6">
+              <p className="text-sm font-bold text-[#FFD700]">🌟 完美通关！太厉害了！</p>
+            </motion.div>
+          )}
+
+          <div className="space-y-3">
+            <button
+              onClick={() => {
+                if (currentLib && unitId + 1 < currentLib.units.length) {
+                  router.push(`/learn/${unitId + 1}`)
+                } else {
+                  router.push('/home')
+                }
+              }}
+              className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] active:scale-[0.98] transition-transform shadow-md shadow-orange-200"
+            >
+              {currentLib && unitId + 1 < currentLib.units.length ? '下一单元 →' : '继续学习'}
+            </button>
+            <button onClick={() => router.push('/home')} className="w-full py-[14px] bg-[#F5F5F0] text-[#666] font-semibold rounded-full text-[15px] active:scale-[0.98]">
+              返回首页
+            </button>
+          </div>
         </motion.div>
       </div>
     )
   }
 
   if (!q || !mounted) return <div className="min-h-screen bg-white" />
+
+  const wordEmoji = getWordEmoji(q.word.english)
 
   return (
     <div className="min-h-screen bg-white flex flex-col">
@@ -249,13 +313,57 @@ export default function LearnPage() {
           />
         </div>
         <div className="flex items-center gap-1">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="#F44336" stroke="none"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" /></svg>
+          <span className={`text-sm ${hearts <= 2 ? 'animate-heart-beat' : ''}`}>❤️</span>
           <span className="text-sm font-bold text-[#F44336]">{hearts}</span>
         </div>
       </div>
 
+      {/* Combo indicator */}
+      <AnimatePresence>
+        {combo >= 2 && (
+          <motion.div
+            initial={{ y: -10, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: -10, opacity: 0 }}
+            className="mx-6 mb-2 text-center"
+          >
+            <span className="inline-flex items-center gap-1 bg-[#FF6B00]/10 text-[#FF6B00] px-3 py-1 rounded-full text-xs font-bold">
+              🔥 {combo} 连击! +{Math.min(combo - 1, 5) * 2} XP加成
+            </span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* XP float animation */}
+      {showXpFloat && (
+        <div className="fixed top-1/3 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+          <motion.span
+            initial={{ y: 0, opacity: 1, scale: 0.5 }}
+            animate={{ y: -60, opacity: 0, scale: 1.2 }}
+            transition={{ duration: 0.8 }}
+            className="text-2xl font-extrabold text-[#FF6B00]"
+          >
+            +{xpFloatVal} XP
+          </motion.span>
+        </div>
+      )}
+
+      {/* Combo burst animation */}
+      {showComboAnim && (
+        <div className="fixed top-1/4 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+          <motion.span
+            initial={{ scale: 0, opacity: 1 }}
+            animate={{ scale: 2, opacity: 0 }}
+            transition={{ duration: 0.6 }}
+            className="text-5xl"
+          >
+            🔥
+          </motion.span>
+        </div>
+      )}
+
       {/* Question */}
-      <div className="flex-1 flex flex-col px-6 pt-6">
+      <div className="flex-1 flex flex-col px-6 pt-4">
         <AnimatePresence mode="wait">
           <motion.div
             key={currentIdx}
@@ -266,7 +374,7 @@ export default function LearnPage() {
             className="flex-1 flex flex-col"
           >
             {/* Question type label */}
-            <p className="text-xs text-[#999] font-medium mb-6 tracking-wide">
+            <p className="text-xs text-[#999] font-medium mb-4 tracking-wide">
               {q.type === 'en_to_cn' && '选择正确的中文释义'}
               {q.type === 'cn_to_en' && '选出对应的英文单词'}
               {q.type === 'listen_choose' && '听音选词'}
@@ -274,13 +382,10 @@ export default function LearnPage() {
               {q.type === 'fill_blank' && '选词填空'}
             </p>
 
-            {/* Word display */}
+            {/* Word display with emoji visual */}
             <div className="mb-8">
               {q.type === 'listen_choose' ? (
-                <button
-                  onClick={() => speak(q.word.english)}
-                  className="flex items-center gap-3"
-                >
+                <button onClick={() => speak(q.word.english)} className="flex items-center gap-3">
                   <div className="w-16 h-16 bg-[#FF6B00] rounded-2xl flex items-center justify-center shadow-md shadow-orange-200">
                     <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
                   </div>
@@ -288,35 +393,53 @@ export default function LearnPage() {
                 </button>
               ) : q.type === 'spell' ? (
                 <div>
-                  <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
-                  <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                  <div className="flex items-center gap-3 mb-2">
+                    {wordEmoji && <span className="text-4xl">{wordEmoji}</span>}
+                    <div>
+                      <p className="text-[28px] font-bold text-[#1A1A1A]">{q.word.chinese}</p>
+                      <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                    </div>
+                  </div>
                   {q.word.example_en && (
-                    <p className="text-sm text-[#666] mt-4 leading-relaxed">
+                    <p className="text-sm text-[#666] mt-3 leading-relaxed bg-[#F5F5F0] p-3 rounded-xl">
                       {q.word.example_en.replace(new RegExp(q.word.english, 'gi'), '______')}
                     </p>
                   )}
                 </div>
               ) : q.type === 'fill_blank' ? (
                 <div>
-                  <p className="text-[17px] font-semibold text-[#1A1A1A] mb-3 leading-relaxed">
-                    {q.word.example_en?.replace(new RegExp(q.word.english, 'gi'), '______') || `${q.word.english} is useful.`}
-                  </p>
+                  <div className="flex items-center gap-2 mb-3">
+                    {wordEmoji && <span className="text-2xl">{wordEmoji}</span>}
+                    <p className="text-[17px] font-semibold text-[#1A1A1A] leading-relaxed">
+                      {q.word.example_en?.replace(new RegExp(q.word.english, 'gi'), '______') || `${q.word.english} is useful.`}
+                    </p>
+                  </div>
                   <p className="text-sm text-[#999]">{q.word.example_cn}</p>
                 </div>
               ) : q.type === 'en_to_cn' ? (
                 <div>
-                  <p className="text-[32px] font-bold text-[#1A1A1A] mb-1">{q.word.english}</p>
-                  <div className="flex items-center gap-2">
-                    <p className="text-sm text-[#999]">{q.word.phonetic}</p>
-                    <button onClick={() => speak(q.word.english)} className="text-[#FF6B00]">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
-                    </button>
+                  <div className="flex items-center gap-3">
+                    {wordEmoji && <span className="text-4xl">{wordEmoji}</span>}
+                    <div>
+                      <p className="text-[32px] font-bold text-[#1A1A1A] mb-1">{q.word.english}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="text-sm text-[#999]">{q.word.phonetic}</p>
+                        <button onClick={() => speak(q.word.english)} className="text-[#FF6B00]">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               ) : (
                 <div>
-                  <p className="text-[28px] font-bold text-[#1A1A1A] mb-1">{q.word.chinese}</p>
-                  <p className="text-sm text-[#999]">{q.word.part_of_speech}</p>
+                  <div className="flex items-center gap-3">
+                    {wordEmoji && <span className="text-3xl">{wordEmoji}</span>}
+                    <div>
+                      <p className="text-[28px] font-bold text-[#1A1A1A]">{q.word.chinese}</p>
+                      <p className="text-sm text-[#999]">{q.word.part_of_speech}</p>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -345,7 +468,7 @@ export default function LearnPage() {
                   <button
                     onClick={() => handleAnswer(spellInput)}
                     disabled={!spellInput.trim()}
-                    className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] disabled:opacity-40 active:scale-[0.98] transition-all"
+                    className="w-full py-[14px] bg-[#FF6B00] text-white font-semibold rounded-full text-[15px] disabled:opacity-40 active:scale-[0.98] transition-all btn-3d"
                   >
                     确认
                   </button>
@@ -382,6 +505,9 @@ export default function LearnPage() {
                       {showFeedback && isCorr && (
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4CAF50" strokeWidth="2.5"><path d="M20 6L9 17l-5-5" /></svg>
                       )}
+                      {showFeedback && isSel && !isCorrect && (
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#F44336" strokeWidth="2.5"><path d="M18 6L6 18M6 6l12 12" /></svg>
+                      )}
                     </motion.button>
                   )
                 })}
@@ -403,11 +529,16 @@ export default function LearnPage() {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-white font-bold text-lg">
-                  {isCorrect ? '答对了!' : '答错了'}
+                  {isCorrect ? (combo >= 3 ? `答对了! 🔥${combo}连击` : '答对了!') : '答错了'}
                 </p>
                 {!isCorrect && (
                   <p className="text-white/80 text-sm mt-0.5">
                     {q.word.english} — {q.word.chinese}
+                  </p>
+                )}
+                {isCorrect && combo >= 2 && (
+                  <p className="text-white/80 text-xs mt-0.5">
+                    连击加成 +{Math.min(combo - 1, 5) * 2} XP
                   </p>
                 )}
               </div>
